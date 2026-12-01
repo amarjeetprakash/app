@@ -188,7 +188,7 @@ def stop_runner():
     print(Fore.YELLOW + "  [🔁] Cleaning up any remaining runner processes...")
     try:
         if os.name == 'nt':
-            ps_cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*runner.py*' } | Remove-CimInstance\""
+            ps_cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process | Where-Object { ($_.Name -like 'python*') -and ($_.CommandLine -like '*runner.py*') } | Remove-CimInstance\""
             subprocess.run(ps_cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             subprocess.run("pkill -9 -f runner.py", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -65,12 +65,25 @@ def init_db():
                 fail_count INTEGER DEFAULT 0,
                 last_status TEXT DEFAULT 'OK',
                 last_sent_at REAL DEFAULT 0.0,
+                last_success_at REAL DEFAULT 0.0,
                 PRIMARY KEY(phone, group_url),
                 FOREIGN KEY(phone) REFERENCES users(phone) ON DELETE CASCADE
             );
         """)
 
-        # Migration: Ensure proxy, group_map, blacklist, and is_paused columns exist on users table
+        # Create sent_messages table (tracks last posted message IDs per group for Replace-Old-Ad mode)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sent_messages (
+                phone TEXT NOT NULL,
+                group_key TEXT NOT NULL,
+                msg_ids TEXT DEFAULT '[]',
+                updated_at REAL DEFAULT 0.0,
+                PRIMARY KEY(phone, group_key),
+                FOREIGN KEY(phone) REFERENCES users(phone) ON DELETE CASCADE
+            );
+        """)
+
+        # Migration: Ensure proxy, group_map, blacklist, is_paused, rotate_mode, and autodel_old exist on users table
         cursor.execute("PRAGMA table_info(users);")
         cols = [c[1] for c in cursor.fetchall()]
         if "proxy" not in cols:
@@ -81,6 +94,16 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN blacklist TEXT DEFAULT '[]';")
         if "is_paused" not in cols:
             cursor.execute("ALTER TABLE users ADD COLUMN is_paused INTEGER DEFAULT 0;")
+        if "rotate_mode" not in cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN rotate_mode INTEGER DEFAULT 0;")
+        if "autodel_old" not in cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN autodel_old INTEGER DEFAULT 0;")
+
+        # Migration: Ensure last_success_at exists on analytics table
+        cursor.execute("PRAGMA table_info(analytics);")
+        an_cols = [c[1] for c in cursor.fetchall()]
+        if "last_success_at" not in an_cols:
+            cursor.execute("ALTER TABLE analytics ADD COLUMN last_success_at REAL DEFAULT 0.0;")
 
         # Migration: Ensure created_at column exists on errors table for 24h retention purging
         cursor.execute("PRAGMA table_info(errors);")
@@ -313,12 +336,17 @@ def _normalize_groups(val: Any) -> List[str]:
         return dedup
     return []
 
+_ALLOWED_USER_CONFIG_KEYS = {
+    "cycle_delay_min", "msg_delay_sec", "groups", "plan_expiry",
+    "proxy", "group_map", "blacklist", "is_paused", "rotate_mode", "autodel_old"
+}
+
 def get_user_config(phone: str) -> Optional[Dict[str, Any]]:
     conn = get_db()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT phone, name, api_id, api_hash, cycle_delay_min, msg_delay_sec, groups, plan_expiry, proxy, group_map, blacklist, is_paused FROM users WHERE phone = ?",
+            "SELECT phone, name, api_id, api_hash, cycle_delay_min, msg_delay_sec, groups, plan_expiry, proxy, group_map, blacklist, is_paused, rotate_mode, autodel_old FROM users WHERE phone = ?",
             (phone,)
         )
         row = cursor.fetchone()
@@ -338,6 +366,8 @@ def get_user_config(phone: str) -> Optional[Dict[str, Any]]:
             except Exception:
                 blk_val = []
         is_p = bool(row["is_paused"]) if "is_paused" in row.keys() and row["is_paused"] else False
+        rot_m = bool(row["rotate_mode"]) if "rotate_mode" in row.keys() and row["rotate_mode"] else False
+        auto_d = bool(row["autodel_old"]) if "autodel_old" in row.keys() and row["autodel_old"] else False
         return {
             "phone": row["phone"],
             "name": row["name"],
@@ -350,7 +380,9 @@ def get_user_config(phone: str) -> Optional[Dict[str, Any]]:
             "proxy": proxy_val,
             "group_map": gmap_val if isinstance(gmap_val, dict) else {},
             "blacklist": _normalize_groups(blk_val),
-            "is_paused": is_p
+            "is_paused": is_p,
+            "rotate_mode": rot_m,
+            "autodel_old": auto_d
         }
     finally:
         conn.close()
@@ -362,6 +394,8 @@ def update_user_config(phone: str, **kwargs):
         set_clauses = []
         params = []
         for key, val in kwargs.items():
+            if key not in _ALLOWED_USER_CONFIG_KEYS:
+                continue
             if key == "groups":
                 val = json.dumps(_normalize_groups(val))
             elif key == "blacklist":
@@ -370,7 +404,7 @@ def update_user_config(phone: str, **kwargs):
                 val = json.dumps(val) if isinstance(val, dict) else (val or "{}")
             elif key == "proxy":
                 val = json.dumps(val) if val is not None else None
-            elif key == "is_paused":
+            elif key in ("is_paused", "rotate_mode", "autodel_old"):
                 val = 1 if val else 0
             elif val is None:
                 pass
@@ -392,7 +426,7 @@ def get_all_user_configs() -> List[Dict[str, Any]]:
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT phone, name, api_id, api_hash, cycle_delay_min, msg_delay_sec, groups, plan_expiry, proxy, group_map, blacklist, is_paused, updated_at FROM users")
+        cursor.execute("SELECT phone, name, api_id, api_hash, cycle_delay_min, msg_delay_sec, groups, plan_expiry, proxy, group_map, blacklist, is_paused, rotate_mode, autodel_old, updated_at FROM users")
         rows = cursor.fetchall()
         res = []
         for r in rows:
@@ -409,6 +443,8 @@ def get_all_user_configs() -> List[Dict[str, Any]]:
                 except Exception:
                     blk_val = []
             is_p = bool(r["is_paused"]) if "is_paused" in r.keys() and r["is_paused"] else False
+            rot_m = bool(r["rotate_mode"]) if "rotate_mode" in r.keys() and r["rotate_mode"] else False
+            auto_d = bool(r["autodel_old"]) if "autodel_old" in r.keys() and r["autodel_old"] else False
             res.append({
                 "phone": r["phone"],
                 "name": r["name"],
@@ -422,6 +458,8 @@ def get_all_user_configs() -> List[Dict[str, Any]]:
                 "group_map": gmap_val if isinstance(gmap_val, dict) else {},
                 "blacklist": _normalize_groups(blk_val),
                 "is_paused": is_p,
+                "rotate_mode": rot_m,
+                "autodel_old": auto_d,
                 "updated_at": r["updated_at"]
             })
         return res
@@ -436,20 +474,21 @@ def log_group_analytics(phone: str, group_url: str, success: bool, status_msg: s
         if success:
             cursor.execute(
                 """
-                INSERT INTO analytics (phone, group_url, success_count, fail_count, last_status, last_sent_at)
-                VALUES (?, ?, 1, 0, ?, ?)
+                INSERT INTO analytics (phone, group_url, success_count, fail_count, last_status, last_sent_at, last_success_at)
+                VALUES (?, ?, 1, 0, ?, ?, ?)
                 ON CONFLICT(phone, group_url) DO UPDATE SET
                     success_count = success_count + 1,
                     last_status = excluded.last_status,
-                    last_sent_at = excluded.last_sent_at
+                    last_sent_at = excluded.last_sent_at,
+                    last_success_at = excluded.last_success_at
                 """,
-                (phone, group_url, status_msg, now_ts)
+                (phone, group_url, status_msg, now_ts, now_ts)
             )
         else:
             cursor.execute(
                 """
-                INSERT INTO analytics (phone, group_url, success_count, fail_count, last_status, last_sent_at)
-                VALUES (?, ?, 0, 1, ?, ?)
+                INSERT INTO analytics (phone, group_url, success_count, fail_count, last_status, last_sent_at, last_success_at)
+                VALUES (?, ?, 0, 1, ?, ?, 0.0)
                 ON CONFLICT(phone, group_url) DO UPDATE SET
                     fail_count = fail_count + 1,
                     last_status = excluded.last_status,
@@ -457,6 +496,69 @@ def log_group_analytics(phone: str, group_url: str, success: bool, status_msg: s
                 """,
                 (phone, group_url, status_msg, now_ts)
             )
+        conn.commit()
+    finally:
+        conn.close()
+
+def get_last_success_map(phone: str) -> Dict[str, float]:
+    """Returns mapping of normalized group_url -> last_success_at timestamp for persistent cooldown checks."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT group_url, last_success_at FROM analytics WHERE phone = ? AND last_success_at > 0",
+            (phone,)
+        )
+        return {
+            str(r["group_url"]).strip().rstrip('/'): float(r["last_success_at"] or 0.0)
+            for r in cursor.fetchall()
+        }
+    finally:
+        conn.close()
+
+def get_last_sent_msg_ids(phone: str, group_key: str) -> List[int]:
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT msg_ids FROM sent_messages WHERE phone = ? AND group_key = ?",
+            (phone, str(group_key))
+        )
+        row = cursor.fetchone()
+        if not row or not row["msg_ids"]:
+            return []
+        try:
+            ids = json.loads(row["msg_ids"])
+            return [int(x) for x in ids if str(x).isdigit()]
+        except Exception:
+            return []
+    finally:
+        conn.close()
+
+def save_last_sent_msg_ids(phone: str, group_key: str, msg_ids: List[int]):
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        clean_ids = [int(x) for x in msg_ids if x is not None]
+        cursor.execute(
+            """
+            INSERT INTO sent_messages (phone, group_key, msg_ids, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(phone, group_key) DO UPDATE SET
+                msg_ids = excluded.msg_ids,
+                updated_at = excluded.updated_at
+            """,
+            (phone, str(group_key), json.dumps(clean_ids), time.time())
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def clear_last_sent_msg_ids(phone: str, group_key: str):
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM sent_messages WHERE phone = ? AND group_key = ?", (phone, str(group_key)))
         conn.commit()
     finally:
         conn.close()
@@ -607,18 +709,22 @@ def clear_errors(phone: str):
 def purge_old_logs_and_analytics(hours: float = 24.0):
     """
     Purges error logs and analytics entries older than `hours` (default 24 hours)
-    from the SQLite database app_data.db.
+    from the SQLite database app_data.db, and stale sent_messages older than 7 days.
     """
     conn = get_db()
     try:
         cursor = conn.cursor()
         cutoff_ts = time.time() - (hours * 3600.0)
+        sent_cutoff_ts = time.time() - (max(hours, 168.0) * 3600.0)
         
         # 1. Clear analytics entries older than cutoff
         cursor.execute("DELETE FROM analytics WHERE last_sent_at > 0 AND last_sent_at < ?", (cutoff_ts,))
         
         # 2. Clear errors older than cutoff
         cursor.execute("DELETE FROM errors WHERE created_at > 0 AND created_at < ?", (cutoff_ts,))
+
+        # 3. Clear stale sent_messages older than 7 days
+        cursor.execute("DELETE FROM sent_messages WHERE updated_at > 0 AND updated_at < ?", (sent_cutoff_ts,))
         
         conn.commit()
     except Exception as e:
