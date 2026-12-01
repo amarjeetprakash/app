@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+from collections import deque
 from types import SimpleNamespace
 
 from telethon.tl.types import (
@@ -17,6 +18,7 @@ from telethon.tl.types import (
 )
 
 import autonight
+import commands
 import db
 import formatting
 import runner
@@ -187,6 +189,77 @@ class TestDbIsolated(unittest.TestCase):
 
                 db.save_last_sent_msg_ids("+10000000001", "123456:42", [501, 502])
                 self.assertEqual(db.get_last_sent_msg_ids("+10000000001", "123456:42"), [501, 502])
+            finally:
+                db.DB_FILE = orig_db
+
+
+class TestCommandDispatch(unittest.TestCase):
+    def test_commands_reply_for_standard_and_compact_forms(self):
+        class FakeClient:
+            def __init__(self):
+                self.handlers = []
+
+            def on(self, _builder):
+                def dec(fn):
+                    self.handlers.append(fn)
+                    return fn
+                return dec
+
+            async def get_me(self):
+                return SimpleNamespace(id=111, first_name="Test", last_name="", username="test")
+
+            async def delete_messages(self, chat_id, msg_ids):
+                pass
+
+        class FakeEvent:
+            def __init__(self, text):
+                self.raw_text = text
+                self.text = text
+                self.out = True
+                self.sender_id = 111
+                self.chat_id = 111
+                self.id = 50
+                self.is_reply = False
+                self.replies = []
+
+            async def respond(self, msg, **_kwargs):
+                self.replies.append(msg)
+                return SimpleNamespace(id=100 + len(self.replies))
+
+        orig_db = db.DB_FILE
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db.DB_FILE = os.path.join(tmpdir, "test_cmds.db")
+            try:
+                db.init_db()
+                db.save_user("+10000000002", "CmdUser", 12345, "hash123")
+                cl = FakeClient()
+                cfg = {"phone": "+10000000002", "name": "CmdUser", "groups": ["https://t.me/test"], "group_map": {}, "blacklist": []}
+                state = {
+                    "delay": 30, "cycle": 7, "use_copy": True, "smart_ad_mode": False,
+                    "rotate_mode": False, "rotate_idx": 0, "autodel_old": False,
+                    "is_paused": False, "blacklist": [], "success_total": 0, "fail_total": 0,
+                    "current_cycle_success": 0, "current_cycle_fail": 0, "next_msg_at": None,
+                    "status": "Idle", "logs": [], "errors": [], "msg_seq": 0, "last_seq_id": None,
+                    "ads_updated": False, "active_ad_ids": set(), "bot_msg_ids": deque(maxlen=500),
+                    "wake_event": asyncio.Event(), "start_time": autonight._get_now_tz(autonight.DEFAULT_AUTONIGHT["tz"]),
+                }
+                async def delayed_delete(_c, _ids, delay=40):
+                    pass
+                async def perform_restart():
+                    pass
+                commands.register_command_handler(cl, "+10000000002", cfg, state, lambda *_a, **_kw: None, delayed_delete, perform_restart)
+                handler = cl.handlers[0]
+
+                async def _run():
+                    for txt in [".help", "/start", "/help", ".status", ".time5m", ".delay25s", ".rotate", ".autodel", ".ping", ".groups"]:
+                        ev = FakeEvent(txt)
+                        await handler(ev)
+                        self.assertGreaterEqual(len(ev.replies), 1, f"No reply for {txt}")
+                    ev_ignored = FakeEvent("...not a command")
+                    await handler(ev_ignored)
+                    self.assertEqual(len(ev_ignored.replies), 0)
+
+                asyncio.run(_run())
             finally:
                 db.DB_FILE = orig_db
 

@@ -43,24 +43,35 @@ try:
 except AttributeError:
     pass
 
+import telethon.errors as _te
 from telethon import TelegramClient, events
 from telethon.errors import (
     ChannelPrivateError,
     ChatAdminRequiredError,
-    ChatSendGifsForbiddenError,
-    ChatSendMediaForbiddenError,
-    ChatSendPlainForbiddenError,
-    ChatSendStickersForbiddenError,
     ChatWriteForbiddenError,
-    EntitiesTooLongError,
-    EntityBoundsInvalidError,
-    FileReferenceExpiredError,
     FloodWaitError,
     PeerFloodError,
     RPCError,
     SlowModeWaitError,
     UserBannedInChannelError,
 )
+
+
+class _MissingTelethonError(Exception):
+    """Sentinel class for Telethon errors absent in older Telethon releases (e.g. 1.34.0)."""
+
+
+def _opt_err(name: str):
+    return getattr(_te, name, _MissingTelethonError)
+
+
+ChatSendGifsForbiddenError = _opt_err("ChatSendGifsForbiddenError")
+ChatSendMediaForbiddenError = _opt_err("ChatSendMediaForbiddenError")
+ChatSendPlainForbiddenError = _opt_err("ChatSendPlainForbiddenError")
+ChatSendStickersForbiddenError = _opt_err("ChatSendStickersForbiddenError")
+EntitiesTooLongError = _opt_err("EntitiesTooLongError")
+EntityBoundsInvalidError = _opt_err("EntityBoundsInvalidError")
+FileReferenceExpiredError = _opt_err("FileReferenceExpiredError")
 from colorama import Fore, Style, init
 
 init(autoreset=True)
@@ -802,7 +813,9 @@ async def run_user_bot(config):
                         except RPCError as e:
                             err_str = str(e).lower()
                             err_name = type(e).__name__
-                            if "not participant" in err_str or "usernotparticipant" in err_str or "banned" in err_str or "forbidden" in err_str or "private" in err_str:
+                            if "chat_send_" in err_str or "send_plain_forbidden" in err_str or "send_media_forbidden" in err_str or "send_stickers_forbidden" in err_str or "send_gifs_forbidden" in err_str:
+                                log_event(f"Send type restricted in {group} ({err_name}). Skipping group.")
+                            elif "not participant" in err_str or "usernotparticipant" in err_str or "banned" in err_str or "forbidden" in err_str or "private" in err_str:
                                 log_event(f"Group {group} restriction ({err_name}). Auto-removing group from target list.")
                                 await auto_remove_group(group, err_name)
                             elif "topic_closed" in err_str:

@@ -5,19 +5,27 @@ import time as time_mod
 from datetime import datetime, timezone
 from typing import Any, List, Optional
 
-from telethon.errors import (
-    ChannelInvalidError,
-    ChannelPrivateError,
-    FloodWaitError,
-    InviteHashExpiredError,
-    InviteHashInvalidError,
-    UsernameInvalidError,
-    UsernameNotOccupiedError,
-)
+import telethon.errors as _te
+from telethon.errors import ChannelPrivateError, FloodWaitError
 
 import db
 
 logger = logging.getLogger(__name__)
+
+
+class _MissingTelethonError(Exception):
+    """Sentinel class for Telethon errors absent in older Telethon releases (e.g. 1.34.0)."""
+
+
+def _opt_err(name: str):
+    return getattr(_te, name, _MissingTelethonError)
+
+
+ChannelInvalidError = _opt_err("ChannelInvalidError")
+InviteHashExpiredError = _opt_err("InviteHashExpiredError")
+InviteHashInvalidError = _opt_err("InviteHashInvalidError")
+UsernameInvalidError = _opt_err("UsernameInvalidError")
+UsernameNotOccupiedError = _opt_err("UsernameNotOccupiedError")
 
 
 def get_telethon_proxy(proxy_cfg: Optional[dict]):

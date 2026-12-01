@@ -90,47 +90,67 @@ def register_command_handler(
             return
 
         text = (event.raw_text or "").strip()
+        if not text:
+            return
+
+        if text.lower().startswith(("/start", "/help")):
+            text = ".help"
+
         if not text.startswith("."):
             return
 
         parts = text.split(maxsplit=1)
-        cmd = parts[0].lower()
+        raw_cmd = parts[0]
+        cmd = raw_cmd.lower()
         cmd_arg = parts[1].strip() if len(parts) > 1 else ""
 
         known_cmd_prefixes = (
-            ".time", ".delay", ".status", ".stats", ".info", ".fetch", ".addnum", ".select",
-            ".addgroup", ".add", ".delall", ".delgroup", ".groups", ".night", ".mode",
-            ".rotate", ".autodel", ".join", ".check", ".smart", ".errors", ".error",
-            ".pause", ".resume", ".ping", ".spintax", ".analytics", ".blacklist",
-            ".quarantine", ".unblacklist", ".unquarantine", ".export", ".import", ".clean",
-            ".help", ".restart", ".show", ".ads", ".showads", ".delad", ".del", ".preview"
+            ".unquarantine", ".unblacklist", ".quarantine", ".blacklist",
+            ".analytics", ".showads", ".delgroup", ".addgroup", ".autodel",
+            ".spintax", ".restart", ".preview", ".addnum", ".select", ".delall",
+            ".groups", ".status", ".errors", ".resume", ".rotate", ".import",
+            ".export", ".delay", ".fetch", ".night", ".check", ".smart",
+            ".error", ".pause", ".clean", ".delad", ".time", ".info",
+            ".mode", ".join", ".ping", ".show", ".help", ".stats", ".add",
+            ".ads", ".del",
         )
-        if not any(
-            cmd == p or (p in (".time", ".delay") and cmd.startswith(p) and cmd[len(p):].isdigit())
-            for p in known_cmd_prefixes
-        ):
+        matched_prefix = None
+        for p in known_cmd_prefixes:
+            if cmd == p or cmd.startswith(p + "@"):
+                matched_prefix = p
+                break
+            if len(cmd) > len(p) and cmd.startswith(p) and not cmd[len(p)].isalpha():
+                matched_prefix = p
+                break
+
+        if not matched_prefix:
             return
+
+        if not cmd_arg and len(raw_cmd) > len(matched_prefix) and not cmd.startswith(matched_prefix + "@"):
+            cmd_arg = raw_cmd[len(matched_prefix):].strip()
+        cmd = matched_prefix
 
         orig_respond = event.respond
 
         async def auto_delete_respond(*args, **kwargs):
             resp = await orig_respond(*args, **kwargs)
             if resp:
-                user_state["bot_msg_ids"].append(resp.id)
-                asyncio.create_task(delayed_delete(event.chat_id, [event.id, resp.id]))
+                rid = getattr(resp, 'id', None)
+                if rid is not None:
+                    user_state["bot_msg_ids"].append(rid)
+                    asyncio.create_task(delayed_delete(event.chat_id, [event.id, rid]))
             return resp
 
         event.respond = auto_delete_respond
         asyncio.create_task(delayed_delete(event.chat_id, [event.id]))
 
-        if cmd == ".time" or (cmd.startswith(".time") and cmd[5:].isdigit()):
-            raw_time_arg = cmd_arg or cmd[5:]
-            m_num = re.search(r'(\d+(?:\.\d+)?)', raw_time_arg)
+        if cmd == ".time":
+            m_num = re.search(r'(\d+(?:\.\d+)?)', cmd_arg)
             if not m_num:
                 await event.respond("❗ Usage: `.time 7m` or `.time 1h`")
                 return
             num_val = float(m_num.group(1))
-            if 'h' in raw_time_arg.lower():
+            if 'h' in cmd_arg.lower():
                 num_val = num_val * 60
             value = int(round(num_val))
             if value <= 0:
@@ -150,9 +170,8 @@ def register_command_handler(
             user_state["next_msg_at"] = _get_now_tz(tz) + timedelta(seconds=sleep_seconds)
             await event.respond(f"✅ Cycle delay set to **{value} minutes**")
 
-        elif cmd == ".delay" or (cmd.startswith(".delay") and cmd[6:].isdigit()):
-            raw_delay_arg = cmd_arg or cmd[6:]
-            value = int(''.join(filter(str.isdigit, raw_delay_arg)) or "0")
+        elif cmd == ".delay":
+            value = int(''.join(filter(str.isdigit, cmd_arg)) or "0")
             if value <= 0:
                 await event.respond("❗ Usage: `.delay 25` (seconds)")
                 return
